@@ -24,7 +24,7 @@ function fixture() {
     assignee_type: string;
     assignee_id: string;
   }[] = [];
-  const comments: { id: string; content: string }[] = [];
+  const comments: { id: string; content: string; steer?: boolean }[] = [];
   let issuePosts = 0,
     agentGets = 0,
     commentPosts = 0,
@@ -60,9 +60,11 @@ function fixture() {
     if (url.includes("/comments")) {
       if (init?.method === "POST") {
         commentPosts++;
+        const parsed = JSON.parse(String(init.body));
         const row = {
           id: "comment-" + commentPosts,
-          content: JSON.parse(String(init.body)).content,
+          content: parsed.content,
+          steer: parsed.steer,
         };
         comments.push(row);
         if (failComment)
@@ -256,6 +258,7 @@ describe("direct Issue routing", () => {
     expect(f.issuePosts).toBe(1);
     expect(f.agentGets).toBe(2);
     expect(f.commentPosts).toBe(1);
+    expect(f.comments[0]!.steer).toBe(true);
   });
   it("recovers a committed Issue after lost response without second POST", async () => {
     const f = fixture();

@@ -216,6 +216,7 @@ export async function routeSlackThreadEvent(
           state.issueId,
           formatDescription(event, messageMarker, true, replyContext),
           fetchImpl,
+          { steer: true },
         );
       } catch (error) {
         // Do not clear ambiguous writes. Explicit rejections are retried by
