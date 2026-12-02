@@ -279,11 +279,19 @@ export async function createComment(
   issueId: string,
   content: string,
   fetchImpl: typeof fetch = fetch,
+  options?: { steer?: boolean },
 ): Promise<MulticaComment> {
   const response = await api(
     config,
     `/api/issues/${encodeURIComponent(issueId)}/comments`,
-    { method: "POST", body: JSON.stringify({ content, type: "comment" }) },
+    {
+      method: "POST",
+      body: JSON.stringify({
+        content,
+        type: "comment",
+        ...(options?.steer ? { steer: true } : {}),
+      }),
+    },
     fetchImpl,
   );
   if (!response.ok) throw new ApiError(response.status);
