@@ -52,7 +52,7 @@ footer 表示消费消息时读取的 **Agent 配置快照**，不是运行实�
 
 配置 Request URL 为 `https://<当前部署>/api/slack/events`，对应 Signing Secret 填入部署环境。新增 scopes 后重新安装。只修改已授权用于 Relay 的 App。
 
-`SLACK_TEAM_ID` 必填；`SLACK_TARGET_USER_IDS`、`SLACK_TARGET_SUBTEAM_IDS` 和 `SLACK_BOT_USER_IDS` 至少配置一个；`SLACK_ALLOWED_CHANNEL_IDS` 保留为白名单配置，默认使用 `all`，也可填写逗号分隔的频道 ID。`SLACK_BLOCKED_CHANNEL_IDS`、`SLACK_ALLOWED_SENDER_IDS` 和 `SLACK_BLOCKED_SENDER_IDS` 可选，黑名单优先于白名单。配置 `SLACK_BOT_USER_IDS` 后，`SLACK_BOT_ALLOWED_SENDER_IDS` 为空会拒绝所有 Bot mention，也可填写 `all` 或逗号分隔的发送者 ID。入站和消费函数都会从正文重新检查 Bot mention；队列 payload 无需新增字段。后续问答仍需再次 mention。
+`SLACK_TEAM_ID` 必填；`SLACK_TARGET_USER_IDS`、`SLACK_TARGET_SUBTEAM_IDS` 和 `SLACK_BOT_USER_IDS` 至少配置一个；`SLACK_ALLOWED_CHANNEL_IDS` 保留为白名单配置，默认使用 `all`，也可填写逗号分隔的频道 ID。`SLACK_BLOCKED_CHANNEL_IDS`、`SLACK_ALLOWED_SENDER_IDS` 和 `SLACK_BLOCKED_SENDER_IDS` 可选，黑名单优先于白名单。如需放行特定内部 Bot 触发（如通知类 Bot），可配置 `SLACK_ALLOWED_BOT_SENDER_IDS`（仅接受显式逗号分隔的 Bot user ID，不支持 `all`，且永远拒绝 `SLACK_BOT_USER_IDS` 自触发；仍受黑名单、频道/发送者策略及本 workspace 校验约束）。配置 `SLACK_BOT_USER_IDS` 后，`SLACK_BOT_ALLOWED_SENDER_IDS` 为空会拒绝所有 Bot mention，也可填写 `all` 或逗号分隔的发送者 ID。入站和消费函数都会从正文重新检查 Bot mention；队列 payload 无需新增字段。后续问答仍需再次 mention。
 
 ## 4. Vercel
 

@@ -314,7 +314,11 @@ export async function acceptSlack(
       config.slackReactionToken,
       fetchImpl,
     );
-    if (author.isBot)
+    if (
+      author.isBot &&
+      (config.botUserIds.has(payload.senderUserId) ||
+        !config.allowedBotSenderIds.has(payload.senderUserId))
+    )
       return json({ action: "ignored", reason: "bot_author" });
     if (isExternalOrGuest(author, config.teamId))
       return json({ action: "ignored", reason: "external_or_guest_author" });

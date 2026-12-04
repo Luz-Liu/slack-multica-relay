@@ -14,6 +14,7 @@ export interface RelayConfig extends ApiConfig {
   allowedSenderIds: Set<string>;
   allowAllSenders: boolean;
   blockedSenderIds: Set<string>;
+  allowedBotSenderIds: Set<string>;
   slackReactionToken: string;
   slackReactionName: string;
   kvRestApiUrl: string;
@@ -43,6 +44,7 @@ export function loadRelayConfig(
   const blockedChannelIds = ids(env.SLACK_BLOCKED_CHANNEL_IDS);
   const allowedSenders = policyIds(env.SLACK_ALLOWED_SENDER_IDS || "all");
   const blockedSenderIds = ids(env.SLACK_BLOCKED_SENDER_IDS);
+  const allowedBotSenderIds = ids(env.SLACK_ALLOWED_BOT_SENDER_IDS);
   const targetUserIds = ids(env.SLACK_TARGET_USER_IDS);
   const targetSubteamIds = ids(env.SLACK_TARGET_SUBTEAM_IDS);
   const botUserIds = ids(env.SLACK_BOT_USER_IDS);
@@ -67,6 +69,7 @@ export function loadRelayConfig(
     allowedSenderIds: allowedSenders.ids,
     allowAllSenders: allowedSenders.all,
     blockedSenderIds,
+    allowedBotSenderIds,
     targetUserIds,
     targetSubteamIds,
     botUserIds,
