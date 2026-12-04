@@ -65,6 +65,8 @@ function admissionFixture(options: {
   author?:
     | "human"
     | "bot"
+    | "external_bot"
+    | "deleted_bot"
     | "fail"
     | "timeout"
     | "malformed"
@@ -130,6 +132,10 @@ function admissionFixture(options: {
         return Response.json({ ok: true, user: { id: userId, is_bot: false, team_id: "T1", is_stranger: true } });
       if (options.author === "deleted")
         return Response.json({ ok: true, user: { id: userId, is_bot: false, team_id: "T1", deleted: true } });
+      if (options.author === "external_bot")
+        return Response.json({ ok: true, user: { id: userId, is_bot: true, team_id: "TEXTERNAL" } });
+      if (options.author === "deleted_bot")
+        return Response.json({ ok: true, user: { id: userId, is_bot: true, team_id: "T1", deleted: true } });
       return Response.json({
         ok: true,
         user: { id: userId, is_bot: options.author === "bot", team_id: "T1" },
@@ -426,6 +432,106 @@ describe("durable admission", () => {
     });
     expect(queueCalls(fetcher)).toHaveLength(0);
     expect(fetcher.mock.calls.filter(([input]) => String(input).includes("/reactions.add"))).toHaveLength(0);
+  });
+  it.each(["message", "app_mention"])(
+    "accepts an explicitly allowlisted internal bot author for %s",
+    async (type) => {
+      const { fetcher } = admissionFixture({ author: "bot" });
+      const response = await acceptSlack(
+        request({
+          ...event,
+          type,
+          user: "U0CCXG29UF7",
+          bot_id: "B0CD6FRPUNQ",
+          app_id: "A0CCXSY7309",
+          text: "<!subteam^S0A5F5HCPN2> 帮忙 Review PR",
+        }),
+        {
+          ...env,
+          SLACK_TARGET_SUBTEAM_IDS: "S0A5F5HCPN2",
+          SLACK_ALLOWED_BOT_SENDER_IDS: "U0CCXG29UF7",
+        },
+        fetcher,
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({
+        action: "accepted",
+        queueMessageId: "msg",
+      });
+      expect(queueCalls(fetcher)).toHaveLength(1);
+      const queued = JSON.parse(String(queueCalls(fetcher)[0]![1]?.body));
+      expect(queued.senderUserId).toBe("U0CCXG29UF7");
+      expect(queued.mention).toEqual({ type: "subteam", id: "S0A5F5HCPN2" });
+    },
+  );
+  it("never allows a configured relay bot to self-trigger even if listed in SLACK_ALLOWED_BOT_SENDER_IDS", async () => {
+    const { fetcher } = admissionFixture({ author: "bot" });
+    const response = await acceptSlack(
+      request({ ...event, user: "UBOT", text: "<@U1> self loop" }),
+      {
+        ...botPolicyEnv,
+        SLACK_ALLOWED_BOT_SENDER_IDS: "UBOT",
+      },
+      fetcher,
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      action: "ignored",
+      reason: "bot_author",
+    });
+    expect(queueCalls(fetcher)).toHaveLength(0);
+  });
+  it("keeps blocked sender precedence over SLACK_ALLOWED_BOT_SENDER_IDS", async () => {
+    const fetcher = vi.fn<typeof fetch>();
+    const response = await acceptSlack(
+      request({ ...event, user: "U0CCXG29UF7" }),
+      {
+        ...env,
+        SLACK_ALLOWED_BOT_SENDER_IDS: "U0CCXG29UF7",
+        SLACK_BLOCKED_SENDER_IDS: "U0CCXG29UF7",
+      },
+      fetcher,
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      action: "ignored",
+      reason: "not_allowed",
+    });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+  it.each(["external_bot", "deleted_bot"] as const)(
+    "still rejects %s even when listed in SLACK_ALLOWED_BOT_SENDER_IDS",
+    async (author) => {
+      const fixture = admissionFixture({ author });
+      const response = await acceptSlack(
+        request({ ...event, user: "U0CCXG29UF7" }),
+        {
+          ...env,
+          SLACK_ALLOWED_BOT_SENDER_IDS: "U0CCXG29UF7",
+        },
+        fixture.fetcher,
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({
+        action: "ignored",
+        reason: "external_or_guest_author",
+      });
+      expect(queueCalls(fixture.fetcher)).toHaveLength(0);
+    },
+  );
+  it("fails closed when SLACK_ALLOWED_BOT_SENDER_IDS is set to all", async () => {
+    const fetcher = vi.fn<typeof fetch>();
+    const response = await acceptSlack(
+      request({ ...event, user: "U0CCXG29UF7" }),
+      {
+        ...env,
+        SLACK_ALLOWED_BOT_SENDER_IDS: "all",
+      },
+      fetcher,
+    );
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ error: "relay_not_configured" });
+    expect(fetcher).not.toHaveBeenCalled();
   });
   it.each([
     "fail",
