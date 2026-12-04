@@ -13,6 +13,11 @@ import {
 import type { MentionMatch } from "./mentions.js";
 import { type ThreadStore } from "./thread-store.js";
 import {
+  buildAuthorizationContext,
+  createAuthorizationProof,
+  type DeployCloseAuthorization,
+} from "./authorization-policy.js";
+import {
   formatTaskTitle,
   formatTaskDescription,
   readTaskMessage,
@@ -27,9 +32,16 @@ export interface SlackThreadEvent {
   text: string;
   mention: MentionMatch;
   files?: unknown;
+  /** 非消息事件（如 reaction 确认）的去重键；缺省时按 messageTs。 */
+  dedupKey?: string;
+  deployClose?: DeployCloseAuthorization;
 }
 export interface ThreadRouterConfig extends ApiConfig {
   store: ThreadStore;
+  authorizationSigningKey?: string;
+  formatTitle?: (event: SlackThreadEvent, scope: string) => string;
+  /** 为 true 时 thread 尚无 issue 则抛 no_thread_issue，不建卡。 */
+  requireExistingIssue?: boolean;
 }
 interface ThreadState {
   version: 2;
@@ -49,7 +61,7 @@ export function threadKey(event: SlackThreadEvent): string {
   return `${event.teamId}:${event.channelId}:${event.threadTs}`;
 }
 export function messageKey(event: SlackThreadEvent): string {
-  return `${event.teamId}:${event.channelId}:${event.messageTs}`;
+  return `${event.teamId}:${event.channelId}:${event.dedupKey ?? event.messageTs}`;
 }
 export function digest(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -71,6 +83,31 @@ export async function routeSlackThreadEvent(
   const msgKey = `relay:${scope}:message:${digest(messageKey(event))}`;
   const lockKey = key + ":lock",
     owner = randomUUID();
+  const formatDescription = (
+    descriptionEvent: SlackThreadEvent,
+    marker: string,
+    followup: boolean,
+    replyContext: Awaited<ReturnType<typeof getSlackReplyContext>>,
+  ): string => {
+    const authorizationContext = buildAuthorizationContext(
+      descriptionEvent,
+      config.authorizationPolicy,
+    );
+    const authorizationProof = config.authorizationSigningKey
+      ? createAuthorizationProof(
+          authorizationContext,
+          config.authorizationSigningKey,
+        )
+      : undefined;
+    return formatTaskDescription(
+      descriptionEvent,
+      marker,
+      followup,
+      replyContext,
+      authorizationContext,
+      authorizationProof,
+    );
+  };
   if (!(await config.store.setIfAbsent(lockKey, owner, 120)))
     throw new Error("thread_lock_busy");
   try {
@@ -108,6 +145,7 @@ export async function routeSlackThreadEvent(
           state.rootMessageKey = `${original.teamId}:${original.channelId}:${original.messageTs}`;
         }
       } else {
+        if (config.requireExistingIssue) throw new Error("no_thread_issue");
         if (state.creating) throw new Error("ambiguous_issue_create");
         const replyContext = await getSlackReplyContext(config, fetchImpl);
         state.rootMessageKey = messageKey(event);
@@ -116,8 +154,8 @@ export async function routeSlackThreadEvent(
         try {
           const created = await createIssue(
             config,
-            formatTaskTitle(event, scope),
-            formatTaskDescription(event, marker, false, replyContext),
+            (config.formatTitle ?? formatTaskTitle)(event, scope),
+            formatDescription(event, marker, false, replyContext),
             fetchImpl,
           );
           state.issueId = created.id;
@@ -176,8 +214,9 @@ export async function routeSlackThreadEvent(
         await createComment(
           config,
           state.issueId,
-          formatTaskDescription(event, messageMarker, true, replyContext),
+          formatDescription(event, messageMarker, true, replyContext),
           fetchImpl,
+          { steer: true },
         );
       } catch (error) {
         // Do not clear ambiguous writes. Explicit rejections are retried by
