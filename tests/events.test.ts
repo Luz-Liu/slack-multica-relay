@@ -62,7 +62,19 @@ function queueCalls(fetcher: ReturnType<typeof vi.fn<typeof fetch>>) {
 function admissionFixture(options: {
   reaction?: "ok" | "fail" | "timeout";
   queueFailures?: number;
-  author?: "human" | "bot" | "fail" | "timeout" | "malformed" | "mismatch";
+  author?:
+    | "human"
+    | "bot"
+    | "fail"
+    | "timeout"
+    | "malformed"
+    | "mismatch"
+    | "external_team"
+    | "missing_team"
+    | "restricted"
+    | "ultra_restricted"
+    | "stranger"
+    | "deleted";
 } = {}) {
   const values = new Map<string, string>();
   const calls: string[] = [];
@@ -105,10 +117,22 @@ function admissionFixture(options: {
       if (options.author === "malformed")
         return Response.json({ ok: true, user: { id: userId } });
       if (options.author === "mismatch")
-        return Response.json({ ok: true, user: { id: "UOTHER", is_bot: false } });
+        return Response.json({ ok: true, user: { id: "UOTHER", is_bot: false, team_id: "T1" } });
+      if (options.author === "external_team")
+        return Response.json({ ok: true, user: { id: userId, is_bot: false, team_id: "TEXTERNAL" } });
+      if (options.author === "missing_team")
+        return Response.json({ ok: true, user: { id: userId, is_bot: false } });
+      if (options.author === "restricted")
+        return Response.json({ ok: true, user: { id: userId, is_bot: false, team_id: "T1", is_restricted: true } });
+      if (options.author === "ultra_restricted")
+        return Response.json({ ok: true, user: { id: userId, is_bot: false, team_id: "T1", is_ultra_restricted: true } });
+      if (options.author === "stranger")
+        return Response.json({ ok: true, user: { id: userId, is_bot: false, team_id: "T1", is_stranger: true } });
+      if (options.author === "deleted")
+        return Response.json({ ok: true, user: { id: userId, is_bot: false, team_id: "T1", deleted: true } });
       return Response.json({
         ok: true,
-        user: { id: userId, is_bot: options.author === "bot" },
+        user: { id: userId, is_bot: options.author === "bot", team_id: "T1" },
       });
     }
     if (url === "https://slack.com/api/reactions.add") {
@@ -365,6 +389,24 @@ describe("durable admission", () => {
     );
     expect(response.status).toBe(200);
     expect(queueCalls(fetcher)).toHaveLength(1);
+  });
+  it.each([
+    "external_team",
+    "missing_team",
+    "restricted",
+    "ultra_restricted",
+    "stranger",
+    "deleted",
+  ] as const)("ignores %s author without 503 retry", async (author) => {
+    const fixture = admissionFixture({ author });
+    const response = await acceptSlack(request(event), env, fixture.fetcher);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      action: "ignored",
+      reason: "external_or_guest_author",
+    });
+    expect(queueCalls(fixture.fetcher)).toHaveLength(0);
+    expect(fixture.calls).toEqual(["author"]);
   });
   it.each([
     {},

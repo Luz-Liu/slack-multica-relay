@@ -265,15 +265,15 @@ describe("deploy close transition authorization", () => {
   }));
   const actions = (deployClose?: AuthorizationEvent["deployClose"]) =>
     buildAuthorizationContext({ ...event, deployClose }, transitionPolicy).profiles[0]?.allowedActions;
-  it("keeps jira.transition only for the owner's own confirm", () => {
+  it("keeps jira.transition for the owner's own confirm and regular requests without deployClose", () => {
     expect(actions({ phase: "confirm", confirmedBy: "U1", askTs: "99.000002", reactionEventTs: "100.000002" }))
       .toEqual(["jira.read", "jira.transition"]);
+    expect(actions(undefined)).toEqual(["jira.read", "jira.transition"]);
   });
   it.each([
     ["the ask phase", { phase: "ask" as const }],
     ["a confirm by someone else", { phase: "confirm" as const, confirmedBy: "UOTHER" }],
     ["a confirm without confirmedBy", { phase: "confirm" as const }],
-    ["no deployClose", undefined],
   ])("drops jira.transition for %s", (_name, deployClose) => {
     expect(actions(deployClose)).toEqual(["jira.read"]);
   });

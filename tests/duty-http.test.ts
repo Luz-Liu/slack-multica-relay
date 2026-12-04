@@ -26,4 +26,14 @@ describe('duty event intake',()=>{
   const r=await dutyActions(new Request('https://relay.test/api/duty/actions',{method:'POST',body:'{}'}),{DUTY_AGENT_TOKEN:'x'.repeat(32)});
   expect(r.status).toBe(401);
  });
+ it('ignores external or guest human senders on duty commands and admits internal members',async()=>{
+  for(const user of [{id:'U1',is_bot:false,team_id:'TEXT'},{id:'U1',is_bot:false},{id:'U1',is_bot:false,team_id:'T1',is_restricted:true},{id:'U1',is_bot:false,team_id:'T1',deleted:true}]) {
+   const f=vi.fn<typeof fetch>(async(input)=>String(input).includes('users.info')?Response.json({ok:true,user}):Response.json({messageId:'queued'}));
+   expect(await admitDuty({team_id:'T1',event:{channel:'C1',ts:'1.1',text:'<@UBOT> 值守 状态',user:'U1'}},relay,{DUTY_SETUP:JSON.stringify(setup)},f)).toBeUndefined();
+   expect(f.mock.calls.some(([u])=>String(u).includes('/publish/'))).toBe(false);
+  }
+  const okFetch=vi.fn<typeof fetch>(async(input)=>String(input).includes('users.info')?Response.json({ok:true,user:{id:'U1',is_bot:false,team_id:'T1'}}):Response.json({messageId:'queued'}));
+  const admitted=await admitDuty({team_id:'T1',event:{channel:'C1',ts:'1.1',text:'<@UBOT> 值守 状态',user:'U1'}},relay,{DUTY_SETUP:JSON.stringify(setup)},okFetch);
+  expect(await admitted?.json()).toEqual({action:'duty_accepted'});
+ });
 });

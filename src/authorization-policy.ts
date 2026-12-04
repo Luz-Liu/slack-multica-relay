@@ -280,10 +280,14 @@ export function buildAuthorizationContext(
   };
   const jiraAccountId = activePolicy.requesterMappings[event.senderUserId];
   if (jiraAccountId) requester.jiraAccountId = jiraAccountId;
-  // jira.transition 只在 owner 本人确认的 confirm 阶段放行。
-  const confirmed =
-    event.deployClose?.phase === "confirm" &&
-    event.deployClose.confirmedBy === event.senderUserId;
+  // deploy_close 链路中 jira.transition 只在 owner 本人确认的 confirm 阶段放行；
+  // 常规 Slack 对话（非 deploy_close）按 policy 配置的动作原样放行。
+  const stripJiraTransition =
+    event.deployClose !== undefined &&
+    !(
+      event.deployClose.phase === "confirm" &&
+      event.deployClose.confirmedBy === event.senderUserId
+    );
   const profiles = activePolicy.profiles
     .filter(
       (profile) =>
@@ -296,7 +300,7 @@ export function buildAuthorizationContext(
         id: profile.id,
         intents: [...profile.intents],
         allowedActions: profile.actions.filter(
-          (action) => action !== "jira.transition" || confirmed,
+          (action) => action !== "jira.transition" || !stripJiraTransition,
         ),
         resumeEligible: profile.resumeSenderIds?.includes(event.senderUserId) ?? false,
       };

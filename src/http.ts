@@ -12,6 +12,7 @@ import {
   type SlackMessageEvent,
 } from "./mentions.js";
 import {
+  isExternalOrGuest,
   lookupSlackAuthor,
   SlackAuthorLookupError,
 } from "./slack-author.js";
@@ -315,6 +316,8 @@ export async function acceptSlack(
     );
     if (author.isBot)
       return json({ action: "ignored", reason: "bot_author" });
+    if (isExternalOrGuest(author, config.teamId))
+      return json({ action: "ignored", reason: "external_or_guest_author" });
   } catch (error) {
     console.warn("relay_author", {
       messageKey: messageKey(payload),

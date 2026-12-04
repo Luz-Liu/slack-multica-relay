@@ -4,7 +4,7 @@ import { loadRelayConfig, type RelayConfig } from './config.js';
 import { UpstashThreadStore } from './thread-store.js';
 import { dutySetup, dutyCommand, dutyActive, ticketKeys } from './duty-policy.js';
 import { DutyService, type DutyEvent } from './duty-service.js';
-import { lookupSlackAuthor } from './slack-author.js';
+import { isExternalOrGuest, lookupSlackAuthor } from './slack-author.js';
 import { digest } from './thread-router.js';
 const reply = (value: unknown,status=200) => Response.json(value,{status});
 function service(env: NodeJS.ProcessEnv, relay: RelayConfig, fetchImpl: typeof fetch): DutyService | undefined {
@@ -26,7 +26,8 @@ export async function admitDuty(body: Record<string,unknown>, relay: RelayConfig
  if(!command && (!intakeBot || (e.thread_ts && e.thread_ts!==e.ts))) return;
  if(!intakeBot) {
    if(e.bot_id || e.subtype==='bot_message') return;
-   if((await lookupSlackAuthor(sender,relay.slackReactionToken,fetchImpl)).isBot) return;
+   const author=await lookupSlackAuthor(sender,relay.slackReactionToken,fetchImpl);
+   if(author.isBot || isExternalOrGuest(author,relay.teamId)) return;
  }
  const event: DutyEvent={teamId:relay.teamId,channelId:e.channel,senderUserId:sender,messageTs:String(e.ts),threadTs:String(e.thread_ts??e.ts),text:String(e.text??'')};
  // All network work goes to the durable queue, including switch replies.
@@ -45,7 +46,11 @@ export async function consumeDuty(request: Request,env: NodeJS.ProcessEnv=proces
   const e=JSON.parse(raw) as DutyEvent;
   if(e.teamId!==relay.teamId || !s.setup.channelIds.includes(e.channelId) || relay.blockedChannelIds.has(e.channelId) || relay.blockedSenderIds.has(e.senderUserId) || !/^[UB][A-Z0-9]+$/.test(e.senderUserId) || !/^\d+\.\d+$/.test(e.messageTs) || !/^\d+\.\d+$/.test(e.threadTs) || typeof e.text!=='string') return reply({action:'ignored'});
   const intakeBot=s.setup.intakeBotIds?.includes(e.senderUserId);
-  if(!intakeBot && (e.senderUserId.startsWith('B') || (await lookupSlackAuthor(e.senderUserId,relay.slackReactionToken,fetchImpl)).isBot)) return reply({action:'ignored'});
+  if(!intakeBot) {
+   if(e.senderUserId.startsWith('B')) return reply({action:'ignored'});
+   const author=await lookupSlackAuthor(e.senderUserId,relay.slackReactionToken,fetchImpl);
+   if(author.isBot || isExternalOrGuest(author,relay.teamId)) return reply({action:'ignored'});
+  }
   const command=dutyCommand(e.text,relay.botUserIds);
   if(command) {
    if(intakeBot || !s.setup.managerSlackIds.includes(e.senderUserId)) return reply({action:'unauthorized_control'});

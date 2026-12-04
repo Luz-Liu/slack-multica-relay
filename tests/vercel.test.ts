@@ -121,7 +121,7 @@ describe("Vercel request adapter", () => {
       const url = String(input);
       if (url === env.KV_REST_API_URL) return Response.json({ result: null });
       if (url.startsWith("https://slack.com/api/users.info"))
-        return Response.json({ ok: true, user: { id: "U2", is_bot: false } });
+        return Response.json({ ok: true, user: { id: "U2", is_bot: false, team_id: "T1" } });
       return Response.json({ messageId: "msg" });
     });
 

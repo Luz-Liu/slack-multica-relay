@@ -127,7 +127,9 @@ EdgeOne Cloud Functions 会把 `Request.body` 暴露为解析值，入口通过 
 
 消费端按当前配置重新匹配，用 `conversations.replies` 取被点的消息，要求作者为 `askBotUserId`、含 `askMarker` 且是 thread 回复（根帖上的 ✅ 忽略），再校验根帖为 Confirm Deploy (production)。通过后以 `phase=confirm` 评论到同一 thread 的 issue（去重键 `reaction:<askTs>:<user>:<reaction>`），已签名的 `authorizationContext.deployClose` 带 `confirmedBy`、`askTs`、`reactionEventTs`。
 
-`jira.transition` 只在 `deployClose.phase=confirm` 且 `confirmedBy` 等于事件发送者时保留；ask 阶段、普通 @ 路径一律剔除。
+`jira.transition` 在 `deployClose` 链路里只在 `phase=confirm` 且 `confirmedBy` 等于事件发送者时保留（`ask` 阶段及非 owner 确认一律剔除）；常规人工对话（非 `deployClose` 链路）按 `RELAY_AUTHORIZATION_POLICY` 中命中的角色 profile 原样放行。
+
+普通入站与值班入站调用 `users.info` 时，除过滤 `is_bot` 外，还会自动忽略外部 Slack Connect 用户（`team_id` 缺失或不等于 `SLACK_TEAM_ID`）、访客（`is_restricted` / `is_ultra_restricted` / `is_stranger`）及已停用账号（`deleted`），避免 `SLACK_BOT_ALLOWED_SENDER_IDS=all` 放进非本 workspace 正式成员。
 
 Slack App 需订阅 `reaction_added` 事件，并补充 scope `reactions:read`。
 

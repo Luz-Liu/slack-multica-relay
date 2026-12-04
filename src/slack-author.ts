@@ -4,6 +4,29 @@ export const SLACK_AUTHOR_LOOKUP_BUDGET_MS = 700;
 export interface SlackAuthor {
   id: string;
   isBot: boolean;
+  teamId?: string;
+  isRestricted?: boolean;
+  isUltraRestricted?: boolean;
+  isStranger?: boolean;
+  deleted?: boolean;
+}
+
+/**
+ * Reject external Slack Connect users, workspace guests, and deleted users.
+ * Missing team_id is treated as external so admission ignores instead of 503-retrying.
+ */
+export function isExternalOrGuest(
+  author: SlackAuthor,
+  expectedTeamId: string,
+): boolean {
+  return (
+    author.deleted === true ||
+    !author.teamId ||
+    author.teamId !== expectedTeamId ||
+    author.isRestricted === true ||
+    author.isUltraRestricted === true ||
+    author.isStranger === true
+  );
 }
 
 export class SlackAuthorLookupError extends Error {
@@ -54,5 +77,16 @@ export async function lookupSlackAuthor(
     throw new SlackAuthorLookupError("invalid_response");
   if (body.user.id !== userId || typeof body.user.is_bot !== "boolean")
     throw new SlackAuthorLookupError("invalid_response");
-  return { id: userId, isBot: body.user.is_bot };
+  const author: SlackAuthor = { id: userId, isBot: body.user.is_bot };
+  if (typeof body.user.team_id === "string" && body.user.team_id)
+    author.teamId = body.user.team_id;
+  if (typeof body.user.is_restricted === "boolean")
+    author.isRestricted = body.user.is_restricted;
+  if (typeof body.user.is_ultra_restricted === "boolean")
+    author.isUltraRestricted = body.user.is_ultra_restricted;
+  if (typeof body.user.is_stranger === "boolean")
+    author.isStranger = body.user.is_stranger;
+  if (typeof body.user.deleted === "boolean")
+    author.deleted = body.user.deleted;
+  return author;
 }
