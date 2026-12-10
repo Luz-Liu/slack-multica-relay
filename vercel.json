@@ -21,6 +21,9 @@
     },
     "api/deploy-close/consume.ts": {
       "maxDuration": 60
+    },
+    "api/pushpin-task/consume.ts": {
+      "maxDuration": 60
     }
   }
 }

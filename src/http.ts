@@ -1,5 +1,6 @@
 import { admitDuty } from "./duty-http.js";
 import { admitDeployClose, admitDeployConfirm } from "./deploy-close.js";
+import { admitPushpinTask } from "./pushpin-task.js";
 import { Receiver } from "@upstash/qstash";
 import { loadRelayConfig, type RelayConfig } from "./config.js";
 import { verifySlackSignature } from "./signature.js";
@@ -261,6 +262,12 @@ export async function acceptSlack(
     record(body.event) &&
     body.event.type === "reaction_added"
   ) {
+    try {
+      const pushpin = await admitPushpinTask(body, config, env, fetchImpl);
+      if (pushpin) return pushpin;
+    } catch {
+      return json({ error: "pushpin_task_admission_failed", retryable: true }, 503);
+    }
     try {
       return await admitDeployConfirm(body, config, env, fetchImpl);
     } catch {
