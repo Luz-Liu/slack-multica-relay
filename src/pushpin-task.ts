@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { Receiver } from "@upstash/qstash";
 import { loadRelayConfig, type RelayConfig } from "./config.js";
+import { verifySlackSignature } from "./signature.js";
 import { UpstashThreadStore } from "./thread-store.js";
 import {
   digest,
@@ -34,12 +35,32 @@ export interface PushpinReactionHit {
   itemUser?: string;
 }
 
+export type BotTaskAction = "done" | "cancel";
+
+export interface BotTaskActionHit {
+  action: BotTaskAction;
+  taskId: string;
+  userId: string;
+  channelId: string;
+  messageTs: string;
+  actionTs: string;
+  responseUrl?: string;
+  message?: Record<string, unknown>;
+}
+
 const SLACK_ID = /^[A-Z][A-Z0-9]+$/u;
 const TS = /^\d+\.\d+$/u;
 const EMOJI_NAME = /^[a-z0-9_+\-]+$/u;
+const TASK_ID = /^T-\d{3,6}$/u;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+const ACTION_ID_MAP: Record<string, BotTaskAction> = {
+  bot_task_done: "done",
+  bot_task_cancel: "cancel",
+};
 const CONSUME_PATH = "/api/pushpin-task/consume";
 const BJ_OFFSET_MS = 8 * 60 * 60 * 1000;
+const MAX_INTERACTION_BODY_BYTES = 256 * 1024;
+const RESPONSE_URL_BUDGET_MS = 1000;
 
 function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -211,6 +232,274 @@ function reply(value: unknown, status = 200): Response {
   return Response.json(value, { status });
 }
 
+function isValidSlackResponseUrl(value: unknown): value is string {
+  if (typeof value !== "string" || !value.trim()) return false;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" && parsed.hostname === "hooks.slack.com";
+  } catch {
+    return false;
+  }
+}
+
+export function matchBotTaskInteraction(
+  payload: Record<string, unknown>,
+  relay: Pick<RelayConfig, "teamId" | "blockedChannelIds" | "blockedSenderIds">,
+  setup: PushpinTaskSetup,
+): BotTaskActionHit | undefined {
+  if (payload.type !== "block_actions") return undefined;
+  const teamObj = record(payload.team) ? payload.team : undefined;
+  const userObj = record(payload.user) ? payload.user : undefined;
+  const channelObj = record(payload.channel) ? payload.channel : undefined;
+  const containerObj = record(payload.container) ? payload.container : undefined;
+  const messageObj = record(payload.message) ? payload.message : undefined;
+  const teamId =
+    typeof teamObj?.id === "string"
+      ? teamObj.id
+      : typeof userObj?.team_id === "string"
+        ? userObj.team_id
+        : undefined;
+  const userId = typeof userObj?.id === "string" ? userObj.id : undefined;
+  const channelId =
+    typeof channelObj?.id === "string"
+      ? channelObj.id
+      : typeof containerObj?.channel_id === "string"
+        ? containerObj.channel_id
+        : undefined;
+  const messageTs =
+    typeof messageObj?.ts === "string"
+      ? messageObj.ts
+      : typeof containerObj?.message_ts === "string"
+        ? containerObj.message_ts
+        : undefined;
+  const actions = Array.isArray(payload.actions) ? payload.actions : [];
+  const firstAction = actions.length > 0 && record(actions[0]) ? actions[0] : undefined;
+  const actionId = typeof firstAction?.action_id === "string" ? firstAction.action_id : "";
+  const mappedAction = ACTION_ID_MAP[actionId];
+  const taskId = typeof firstAction?.value === "string" ? firstAction.value.trim().toUpperCase() : "";
+  const rawActionTs =
+    typeof firstAction?.action_ts === "string" && TS.test(firstAction.action_ts)
+      ? firstAction.action_ts
+      : messageTs;
+
+  if (
+    teamId !== relay.teamId ||
+    !userId ||
+    userId !== setup.ownerSlackUserId ||
+    relay.blockedSenderIds.has(userId) ||
+    !channelId ||
+    channelId !== setup.dmChannelId ||
+    relay.blockedChannelIds.has(channelId) ||
+    !mappedAction ||
+    !TASK_ID.test(taskId) ||
+    !messageTs ||
+    !TS.test(messageTs) ||
+    !rawActionTs ||
+    !TS.test(rawActionTs)
+  ) {
+    return undefined;
+  }
+
+  return {
+    action: mappedAction,
+    taskId,
+    userId,
+    channelId,
+    messageTs,
+    actionTs: rawActionTs,
+    ...(isValidSlackResponseUrl(payload.response_url) ? { responseUrl: payload.response_url } : {}),
+    ...(messageObj ? { message: messageObj } : {}),
+  };
+}
+
+function transformTerminalMrkdwn(raw: string, action: BotTaskAction, taskId: string): string {
+  const icon = action === "done" ? "✅" : "⚪";
+  const suffix = action === "done" ? "（已完成）" : "（已取消）";
+  const trimmed = raw.trim();
+  const prefixRe = /^(?:📌|🔄|⏸️|✅|⚪|:pushpin:|:white_check_mark:|:white_circle:)\s*\*T-\d+\*(?:（[^）]*）)?｜/u;
+  if (prefixRe.test(trimmed)) {
+    return trimmed.replace(prefixRe, `${icon} *${taskId}*${suffix}｜`);
+  }
+  return trimmed ? `${icon} *${taskId}*${suffix}｜${trimmed}` : `${icon} *${taskId}*${suffix}`;
+}
+
+export function buildTerminalCardUpdate(hit: BotTaskActionHit): {
+  replace_original: true;
+  text: string;
+  blocks: Record<string, unknown>[];
+} {
+  const rawBlocks = Array.isArray(hit.message?.blocks) ? hit.message.blocks : [];
+  const rawFallback = typeof hit.message?.text === "string" ? hit.message.text : "";
+  const updatedBlocks: Record<string, unknown>[] = [];
+  let updatedFirstSection = false;
+  let updatedText = transformTerminalMrkdwn(rawFallback, hit.action, hit.taskId);
+
+  for (const blk of rawBlocks) {
+    if (!record(blk)) continue;
+    if (blk.type === "actions") continue;
+    if (!updatedFirstSection && blk.type === "section" && record(blk.text) && typeof blk.text.text === "string") {
+      const nextText = transformTerminalMrkdwn(blk.text.text, hit.action, hit.taskId);
+      updatedText = nextText;
+      updatedFirstSection = true;
+      updatedBlocks.push({
+        type: "section",
+        text: { type: "mrkdwn", text: nextText },
+      });
+      continue;
+    }
+    updatedBlocks.push(blk);
+  }
+
+  if (updatedBlocks.length === 0) {
+    updatedBlocks.push({
+      type: "section",
+      text: { type: "mrkdwn", text: updatedText },
+    });
+  }
+
+  return {
+    replace_original: true,
+    text: updatedText,
+    blocks: updatedBlocks,
+  };
+}
+
+export function formatBotTaskActionInstruction(hit: {
+  action: BotTaskAction;
+  taskId: string;
+  channelId: string;
+  messageTs: string;
+}): string {
+  const cmd =
+    hit.action === "done"
+      ? `/Users/luz/.local/bin/bot-tasks done ${hit.taskId} --note "Slack DM 卡片点击完成"`
+      : `/Users/luz/.local/bin/bot-tasks cancel ${hit.taskId} --reason "Slack DM 卡片点击取消"`;
+  return [
+    `[bot-task-action:v1] Luz 在 Slack DM 任务卡点击了正向按钮（action=${hit.action}, task_id=${hit.taskId}），请按 \`bot-tasks\` skill 静默同步本地状态（不要回复原频道，也不要往 DM 发新消息）：`,
+    `- task_id: ${hit.taskId}`,
+    `- action: ${hit.action}`,
+    `- dm_channel: ${hit.channelId}`,
+    `- dm_message_ts: ${hit.messageTs}`,
+    `- 执行命令：\`${cmd}\``,
+  ].join("\n");
+}
+
+/** Slack Interactivity（block_actions）入口：验签 + 仅认 owner → 入队同步本机 + 立即清空 DM 卡片按钮。 */
+export async function acceptSlackInteraction(
+  request: Request,
+  env: NodeJS.ProcessEnv = process.env,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Response> {
+  if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405);
+  let relay: RelayConfig;
+  try {
+    relay = loadRelayConfig(env);
+  } catch {
+    return reply({ error: "relay_not_configured" }, 500);
+  }
+  const setup = loadSetup(env);
+  if (!setup) return reply({ action: "disabled" });
+
+  const raw = await request.text();
+  if (Buffer.byteLength(raw, "utf8") > MAX_INTERACTION_BODY_BYTES) {
+    return reply({ error: "body_too_large" }, 413);
+  }
+  if (
+    !verifySlackSignature(
+      raw,
+      request.headers.get("x-slack-request-timestamp") ?? undefined,
+      request.headers.get("x-slack-signature") ?? undefined,
+      relay.signingSecret,
+    )
+  ) {
+    return reply({ error: "invalid_signature" }, 401);
+  }
+
+  const payloadParam = new URLSearchParams(raw).get("payload");
+  if (!payloadParam) return reply({ error: "invalid_payload" }, 400);
+  let payload: unknown;
+  try {
+    payload = JSON.parse(payloadParam);
+  } catch {
+    return reply({ error: "invalid_payload" }, 400);
+  }
+  if (!record(payload)) return reply({ error: "invalid_payload" }, 400);
+
+  const hit = matchBotTaskInteraction(payload, relay, setup);
+  if (!hit) return reply({ action: "ignored" });
+
+  const published = await publishPushpinTask(
+    relay,
+    fetchImpl,
+    {
+      kind: "bot_task_action",
+      teamId: relay.teamId,
+      action: hit.action,
+      taskId: hit.taskId,
+      userId: hit.userId,
+      channelId: hit.channelId,
+      messageTs: hit.messageTs,
+      actionTs: hit.actionTs,
+    },
+    digest(`bot-task-action:${hit.taskId}:${hit.action}:${hit.messageTs}`),
+    digest(`pushpin-task:inbox:${setup.ownerSlackUserId}`),
+  );
+  if (!published) {
+    return reply({ error: "bot_task_action_queue_unavailable", retryable: true }, 503);
+  }
+
+  let cardUpdated = false;
+  if (hit.responseUrl) {
+    try {
+      const updateResp = await fetchImpl(hit.responseUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(buildTerminalCardUpdate(hit)),
+        signal: AbortSignal.timeout(RESPONSE_URL_BUDGET_MS),
+      });
+      cardUpdated = updateResp.ok;
+    } catch {
+      cardUpdated = false;
+    }
+  }
+
+  console.info("bot_task_interaction_admission", {
+    taskId: hit.taskId,
+    action: hit.action,
+    messageTs: hit.messageTs,
+    cardUpdated,
+  });
+  return new Response("", { status: 200 });
+}
+
+function matchQueuedBotTaskAction(
+  payload: Record<string, unknown>,
+  relay: Pick<RelayConfig, "teamId" | "blockedChannelIds" | "blockedSenderIds">,
+  setup: PushpinTaskSetup,
+): { action: BotTaskAction; taskId: string; userId: string; channelId: string; messageTs: string; actionTs: string } | undefined {
+  if (payload.kind !== "bot_task_action") return undefined;
+  const action = payload.action === "done" || payload.action === "cancel" ? payload.action : undefined;
+  const taskId = typeof payload.taskId === "string" ? payload.taskId : "";
+  const userId = typeof payload.userId === "string" ? payload.userId : "";
+  const channelId = typeof payload.channelId === "string" ? payload.channelId : "";
+  const messageTs = typeof payload.messageTs === "string" ? payload.messageTs : "";
+  const actionTs = typeof payload.actionTs === "string" ? payload.actionTs : "";
+  if (
+    payload.teamId !== relay.teamId ||
+    !action ||
+    !TASK_ID.test(taskId) ||
+    userId !== setup.ownerSlackUserId ||
+    relay.blockedSenderIds.has(userId) ||
+    channelId !== setup.dmChannelId ||
+    relay.blockedChannelIds.has(channelId) ||
+    !TS.test(messageTs) ||
+    !TS.test(actionTs)
+  ) {
+    return undefined;
+  }
+  return { action, taskId, userId, channelId, messageTs, actionTs };
+}
+
 export async function consumePushpinTask(
   request: Request,
   env: NodeJS.ProcessEnv = process.env,
@@ -247,23 +536,49 @@ export async function consumePushpinTask(
   } catch {
     return reply({ error: "invalid_event" }, 400);
   }
-  const hit =
+
+  let date: string;
+  let threadEvent: SlackThreadEvent;
+  let logMeta: Record<string, unknown>;
+
+  const pushpinHit =
     record(payload) && payload.kind === "pushpin" && record(payload.event)
       ? matchPushpinTask(payload.teamId, payload.event, relay, setup)
       : undefined;
-  if (!hit) return reply({ action: "ignored", reason: "policy_changed" });
+  const actionHit =
+    !pushpinHit && record(payload) ? matchQueuedBotTaskAction(payload, relay, setup) : undefined;
 
-  const { date, syntheticThreadTs } = bjDayFromTs(hit.eventTs);
-  const threadEvent: SlackThreadEvent = {
-    teamId: relay.teamId,
-    channelId: setup.dmChannelId,
-    messageTs: hit.eventTs,
-    threadTs: syntheticThreadTs,
-    senderUserId: hit.user,
-    text: formatPushpinInstruction(hit, setup),
-    mention: { type: "user", id: setup.ownerSlackUserId },
-    dedupKey: `pushpin:${hit.channelId}:${hit.messageTs}:${hit.user}:${hit.reaction}`,
-  };
+  if (pushpinHit) {
+    const day = bjDayFromTs(pushpinHit.eventTs);
+    date = day.date;
+    threadEvent = {
+      teamId: relay.teamId,
+      channelId: setup.dmChannelId,
+      messageTs: pushpinHit.eventTs,
+      threadTs: day.syntheticThreadTs,
+      senderUserId: pushpinHit.user,
+      text: formatPushpinInstruction(pushpinHit, setup),
+      mention: { type: "user", id: setup.ownerSlackUserId },
+      dedupKey: `pushpin:${pushpinHit.channelId}:${pushpinHit.messageTs}:${pushpinHit.user}:${pushpinHit.reaction}`,
+    };
+    logMeta = { sourceChannelId: pushpinHit.channelId, sourceMessageTs: pushpinHit.messageTs, date };
+  } else if (actionHit) {
+    const day = bjDayFromTs(actionHit.actionTs);
+    date = day.date;
+    threadEvent = {
+      teamId: relay.teamId,
+      channelId: setup.dmChannelId,
+      messageTs: actionHit.actionTs,
+      threadTs: day.syntheticThreadTs,
+      senderUserId: actionHit.userId,
+      text: formatBotTaskActionInstruction(actionHit),
+      mention: { type: "user", id: setup.ownerSlackUserId },
+      dedupKey: `bot-task-action:${actionHit.taskId}:${actionHit.action}:${actionHit.messageTs}`,
+    };
+    logMeta = { taskId: actionHit.taskId, taskAction: actionHit.action, messageTs: actionHit.messageTs, date };
+  } else {
+    return reply({ action: "ignored", reason: "policy_changed" });
+  }
 
   try {
     const deadline = AbortSignal.timeout(45000);
@@ -283,16 +598,11 @@ export async function consumePushpinTask(
       },
       boundedFetch,
     );
-    console.info("pushpin_task_dispatch", {
-      ...result,
-      sourceChannelId: hit.channelId,
-      sourceMessageTs: hit.messageTs,
-      date,
-    });
+    console.info("pushpin_task_dispatch", { ...result, ...logMeta });
     return reply({ ...result, date });
   } catch (error) {
     const code = error instanceof Error && /^[a-z_]+$/u.test(error.message) ? error.message : "pushpin_task_failed";
-    console.warn("pushpin_task_dispatch", { reason: code, sourceMessageTs: hit.messageTs });
+    console.warn("pushpin_task_dispatch", { reason: code, ...logMeta });
     return reply({ error: code, retryable: true }, 503);
   }
 }
