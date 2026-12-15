@@ -2,8 +2,11 @@ import { createHmac } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { acceptSlack } from "../src/http.js";
 import {
+  acceptSlackInteraction,
   bjDayFromTs,
+  buildTerminalCardUpdate,
   consumePushpinTask,
+  matchBotTaskInteraction,
   matchPushpinTask,
   pushpinTaskSetup,
 } from "../src/pushpin-task.js";
@@ -236,5 +239,217 @@ describe("consumePushpinTask", () => {
     expect(j2.issueId).toBe("issue-day-1");
     expect(createCommentSpy).toHaveBeenCalledTimes(1);
     expect(createCommentSpy.mock.calls[0]![2]).toContain("--channel CPUB2 --ts 1796800500.000300");
+  });
+
+  it("consumes queued bot_task_action and appends [bot-task-action:v1] to the daily inbox issue", async () => {
+    const fetchMock = makeKvFetcher();
+    vi.spyOn(api, "findIssue").mockResolvedValue(undefined);
+    vi.spyOn(api, "findComment").mockResolvedValue(undefined);
+    vi.spyOn(api, "validateMappedIssue").mockResolvedValue(undefined);
+    const createIssueSpy = vi.spyOn(api, "createIssue").mockResolvedValue({
+      id: "issue-day-btn",
+      title: "Pushpin TODO Inbox",
+    });
+    const createCommentSpy = vi.spyOn(api, "createComment").mockResolvedValue({
+      id: "comment-btn",
+      content: "ok",
+    });
+    vi.spyOn(api, "getSlackReplyContext").mockResolvedValue({
+      type: "slack_reply_context",
+      source: "agent_config",
+      agentId: AGENT,
+      capturedAt: "2026-12-15T06:00:00.000Z",
+      status: "available",
+      model: "gemini-4-neon",
+      serviceTier: "default",
+    });
+
+    const body = {
+      kind: "bot_task_action",
+      teamId: "T1",
+      action: "done",
+      taskId: "T-008",
+      userId: "ULUZ",
+      channelId: "DDM1",
+      messageTs: "1797315000.000100",
+      actionTs: "1797315100.000200",
+    };
+    const mkReq = (b: unknown) =>
+      new Request("https://relay.test/api/pushpin-task/consume", {
+        method: "POST",
+        headers: { "upstash-signature": "sig" },
+        body: JSON.stringify(b),
+      });
+
+    const r1 = await consumePushpinTask(mkReq(body), enabled, fetchMock);
+    expect(r1.status).toBe(200);
+    const j1 = await r1.json();
+    expect(j1.action).toBe("created");
+    expect(createIssueSpy).toHaveBeenCalledTimes(1);
+    const [, , desc] = createIssueSpy.mock.calls[0]!;
+    expect(desc).toContain("[bot-task-action:v1]");
+    expect(desc).toContain("/Users/luz/.local/bin/bot-tasks done T-008");
+
+    // Duplicate delivery is ignored
+    const rDup = await consumePushpinTask(mkReq(body), enabled, fetchMock);
+    expect(rDup.status).toBe(200);
+    expect((await rDup.json()).action).toBe("duplicate");
+    expect(createCommentSpy).not.toHaveBeenCalled();
+
+    // Non-owner queued action is ignored
+    const rBad = await consumePushpinTask(mkReq({ ...body, userId: "UOTHER" }), enabled, fetchMock);
+    expect(rBad.status).toBe(200);
+    expect((await rBad.json()).action).toBe("ignored");
+  });
+});
+
+function signedInteraction(payload: unknown, secret = "test"): Request {
+  const body = new URLSearchParams({ payload: JSON.stringify(payload) }).toString();
+  const ts = String(Math.floor(Date.now() / 1000));
+  return new Request("https://relay.test/api/slack/interactions", {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      "x-slack-request-timestamp": ts,
+      "x-slack-signature":
+        "v0=" + createHmac("sha256", secret).update("v0:" + ts + ":" + body).digest("hex"),
+    },
+    body,
+  });
+}
+
+const sampleInteractionPayload = {
+  type: "block_actions",
+  team: { id: "T1" },
+  user: { id: "ULUZ", team_id: "T1" },
+  channel: { id: "DDM1" },
+  response_url: "https://hooks.slack.com/actions/T1/12345/abcdef",
+  message: {
+    ts: "1797315000.000100",
+    text: "📌 *T-008*｜[GRM-2920] 屏蔽创建入口\n来源：#grooming-dev · <https://slack.test/p1|原消息>",
+    blocks: [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: "📌 *T-008*｜[GRM-2920] 屏蔽创建入口\n来源：#grooming-dev · <https://slack.test/p1|原消息>",
+        },
+      },
+      {
+        type: "actions",
+        block_id: "bot_task_actions_T-008",
+        elements: [
+          { type: "button", action_id: "bot_task_done", value: "T-008" },
+          { type: "button", action_id: "bot_task_cancel", value: "T-008" },
+        ],
+      },
+    ],
+  },
+  actions: [
+    {
+      action_id: "bot_task_done",
+      value: "T-008",
+      action_ts: "1797315100.000200",
+    },
+  ],
+};
+
+describe("acceptSlackInteraction (bot-task forward-only buttons)", () => {
+  it("rejects invalid Slack signatures with 401", async () => {
+    const fetchMock = vi.fn<typeof fetch>();
+    const res = await acceptSlackInteraction(
+      signedInteraction(sampleInteractionPayload, "wrong-secret"),
+      enabled,
+      fetchMock,
+    );
+    expect(res.status).toBe(401);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("ignores non-owner clicks, wrong channels, unknown actions, and invalid task IDs", async () => {
+    const setup = pushpinTaskSetup(JSON.stringify(minimalSetup))!;
+    const relay = { teamId: "T1", blockedChannelIds: new Set<string>(), blockedSenderIds: new Set<string>() };
+    expect(matchBotTaskInteraction({ ...sampleInteractionPayload, user: { id: "UOTHER" } }, relay, setup)).toBeUndefined();
+    expect(matchBotTaskInteraction({ ...sampleInteractionPayload, channel: { id: "COTHER" } }, relay, setup)).toBeUndefined();
+    expect(
+      matchBotTaskInteraction(
+        { ...sampleInteractionPayload, actions: [{ action_id: "unknown", value: "T-008", action_ts: "1.2" }] },
+        relay,
+        setup,
+      ),
+    ).toBeUndefined();
+    expect(
+      matchBotTaskInteraction(
+        { ...sampleInteractionPayload, actions: [{ action_id: "bot_task_done", value: "bad-id", action_ts: "1.2" }] },
+        relay,
+        setup,
+      ),
+    ).toBeUndefined();
+  });
+
+  it("enqueues to /api/pushpin-task/consume and replaces card in-place clearing buttons (done & cancel)", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.includes("/v2/publish/")) return Response.json({ messageId: "m1" });
+      if (url === "https://hooks.slack.com/actions/T1/12345/abcdef") return new Response("ok", { status: 200 });
+      throw new Error("unexpected_url " + url);
+    });
+
+    const res = await acceptSlackInteraction(signedInteraction(sampleInteractionPayload), enabled, fetchMock);
+    expect(res.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    const [qUrl, qInit] = fetchMock.mock.calls[0]!;
+    expect(String(qUrl)).toContain("/v2/publish/https://relay.test/api/pushpin-task/consume");
+    const qHeaders = qInit?.headers as Record<string, string>;
+    expect(qHeaders["Upstash-Deduplication-Id"]).toBe(digest("bot-task-action:T-008:done:1797315000.000100"));
+    expect(JSON.parse(String(qInit?.body))).toMatchObject({
+      kind: "bot_task_action",
+      action: "done",
+      taskId: "T-008",
+      userId: "ULUZ",
+      channelId: "DDM1",
+    });
+
+    const [rUrl, rInit] = fetchMock.mock.calls[1]!;
+    expect(String(rUrl)).toBe("https://hooks.slack.com/actions/T1/12345/abcdef");
+    const cardBody = JSON.parse(String(rInit?.body));
+    expect(cardBody.replace_original).toBe(true);
+    expect(cardBody.blocks).toHaveLength(1);
+    expect(cardBody.blocks[0].type).toBe("section");
+    expect(cardBody.blocks[0].text.text).toContain("✅ *T-008*（已完成）｜[GRM-2920] 屏蔽创建入口");
+
+    // Verify cancel card transform too
+    const cancelCard = buildTerminalCardUpdate({
+      action: "cancel",
+      taskId: "T-008",
+      userId: "ULUZ",
+      channelId: "DDM1",
+      messageTs: "1797315000.000100",
+      actionTs: "1797315100.000200",
+      message: sampleInteractionPayload.message,
+    });
+    expect(cancelCard.blocks).toHaveLength(1);
+    expect((cancelCard.blocks[0]!.text as { text: string }).text).toContain("⚪ *T-008*（已取消）｜[GRM-2920] 屏蔽创建入口");
+  });
+
+  it("blocks SSRF response_url outside hooks.slack.com and skips card update on QStash 503", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.includes("/v2/publish/")) return Response.json({ messageId: "m1" });
+      throw new Error("should_not_fetch " + url);
+    });
+    const ssrfRes = await acceptSlackInteraction(
+      signedInteraction({ ...sampleInteractionPayload, response_url: "https://evil.example/hook" }),
+      enabled,
+      fetchMock,
+    );
+    expect(ssrfRes.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const failQueue = vi.fn<typeof fetch>(async () => new Response("err", { status: 500 }));
+    const errRes = await acceptSlackInteraction(signedInteraction(sampleInteractionPayload), enabled, failQueue);
+    expect(errRes.status).toBe(503);
+    expect(failQueue).toHaveBeenCalledTimes(1);
   });
 });
