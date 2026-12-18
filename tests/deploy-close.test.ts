@@ -172,8 +172,11 @@ describe("deploy close admission", () => {
     expect(rootMentionsOwner("<@ULUZ>", "ULUZ")).toBe(true);
     expect(rootMentionsOwner("<@ULUZX>", "ULUZ")).toBe(false);
   });
-  it("rejects setup without required ids", () => {
+  it("rejects setup without required ids or with invalid mode", () => {
     expect(() => deployCloseSetup(JSON.stringify({ ...setup, projectId: "x" }))).toThrow();
+    expect(() => deployCloseSetup(JSON.stringify({ ...setup, mode: "silent" }))).toThrow();
+    expect(deployCloseSetup(JSON.stringify(setup))?.mode).toBe("ask");
+    expect(deployCloseSetup(JSON.stringify({ ...setup, mode: "auto" }))?.mode).toBe("auto");
     expect(deployCloseSetup(undefined)).toBeUndefined();
   });
 });
@@ -220,6 +223,45 @@ describe("deploy close consumer", () => {
   it("is disabled when the switch is removed", async () => {
     const response = await consumeDeployClose(consumeRequest(queued), base, fetcher());
     expect(await response.json()).toEqual({ action: "disabled" });
+  });
+  it("dispatches phase=auto with jira.transition only for success when mode=auto", async () => {
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    vi.spyOn(api, "findIssue").mockResolvedValue(undefined);
+    vi.spyOn(api, "getSlackReplyContext").mockResolvedValue(undefined as never);
+    const create = vi.spyOn(api, "createIssue").mockResolvedValue({ id: "i-auto" } as api.MulticaIssue);
+    const autoEnv = {
+      ...base,
+      DEPLOY_CLOSE_SETUP: JSON.stringify({ ...setup, mode: "auto" }),
+      RELAY_AUTHORIZATION_SIGNING_KEY: "k".repeat(32),
+      RELAY_AUTHORIZATION_POLICY: JSON.stringify({
+        version: 1,
+        policyId: "p",
+        profiles: [{
+          id: "deploy-close",
+          intents: ["deploy_close"],
+          actions: ["slack.read", "slack.reply", "jira.read", "jira.assign", "jira.transition"],
+          channelIds: ["C1"],
+          senderIds: ["UGHA"],
+          mentionTargetIds: ["ULUZ"],
+        }],
+      }),
+    };
+    const okRes = await consumeDeployClose(consumeRequest(queued), autoEnv, fetcher());
+    expect(await okRes.json()).toEqual({ action: "created", issueId: "i-auto", signal: "success" });
+    const okDesc = create.mock.calls[0]![2];
+    expect(okDesc).toContain('"phase": "auto"');
+    expect(okDesc).toContain('"jira.transition"');
+
+    create.mockClear();
+    const failRes = await consumeDeployClose(
+      consumeRequest({ ...queued, messageTs: "200.000009", text: "Deploy failed." }),
+      autoEnv,
+      fetcher(),
+    );
+    expect(await failRes.json()).toEqual({ action: "created", issueId: "i-auto", signal: "failed" });
+    const failDesc = create.mock.calls[0]![2];
+    expect(failDesc).toContain('"phase": "ask"');
+    expect(failDesc).not.toContain('"jira.transition"');
   });
 });
 

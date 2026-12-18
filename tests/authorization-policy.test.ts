@@ -265,9 +265,10 @@ describe("deploy close transition authorization", () => {
   }));
   const actions = (deployClose?: AuthorizationEvent["deployClose"]) =>
     buildAuthorizationContext({ ...event, deployClose }, transitionPolicy).profiles[0]?.allowedActions;
-  it("keeps jira.transition for the owner's own confirm and regular requests without deployClose", () => {
+  it("keeps jira.transition for owner confirm, server-configured auto phase, and regular requests without deployClose", () => {
     expect(actions({ phase: "confirm", confirmedBy: "U1", askTs: "99.000002", reactionEventTs: "100.000002" }))
       .toEqual(["jira.read", "jira.transition"]);
+    expect(actions({ phase: "auto" })).toEqual(["jira.read", "jira.transition"]);
     expect(actions(undefined)).toEqual(["jira.read", "jira.transition"]);
   });
   it.each([
@@ -280,6 +281,8 @@ describe("deploy close transition authorization", () => {
   it("signs the deployClose phase into the context and omits it otherwise", () => {
     const confirmed = buildAuthorizationContext({ ...event, deployClose: { phase: "confirm", confirmedBy: "U1" } }, transitionPolicy);
     expect(confirmed.deployClose).toEqual({ phase: "confirm", confirmedBy: "U1" });
+    const auto = buildAuthorizationContext({ ...event, deployClose: { phase: "auto" } }, transitionPolicy);
+    expect(auto.deployClose).toEqual({ phase: "auto" });
     expect(Object.hasOwn(buildAuthorizationContext(event, transitionPolicy), "deployClose")).toBe(false);
   });
   it("accepts jira.transition in a policy", () => {

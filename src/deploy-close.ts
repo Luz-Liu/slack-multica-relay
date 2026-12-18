@@ -27,6 +27,7 @@ export interface DeployCloseSetup {
   askBotUserId?: string;
   confirmReaction: string;
   askMarker: string;
+  mode: "ask" | "auto";
 }
 export type DeploySignal = "success" | "failed";
 export interface DeployCloseEvent {
@@ -76,7 +77,8 @@ export function deployCloseSetup(raw: string | undefined): DeployCloseSetup | un
     (value.rootPrefilterMention !== undefined && typeof value.rootPrefilterMention !== "boolean") ||
     (value.askBotUserId !== undefined && (typeof value.askBotUserId !== "string" || !SLACK_ID.test(value.askBotUserId))) ||
     (value.confirmReaction !== undefined && (typeof value.confirmReaction !== "string" || !EMOJI_NAME.test(value.confirmReaction))) ||
-    (value.askMarker !== undefined && (typeof value.askMarker !== "string" || !value.askMarker.trim() || value.askMarker.trim() !== value.askMarker))
+    (value.askMarker !== undefined && (typeof value.askMarker !== "string" || !value.askMarker.trim() || value.askMarker.trim() !== value.askMarker)) ||
+    (value.mode !== undefined && value.mode !== "ask" && value.mode !== "auto")
   )
     throw new Error("invalid_deploy_close_setup");
   return {
@@ -93,6 +95,7 @@ export function deployCloseSetup(raw: string | undefined): DeployCloseSetup | un
     ...(value.askBotUserId !== undefined ? { askBotUserId: value.askBotUserId } : {}),
     confirmReaction: value.confirmReaction ?? "white_check_mark",
     askMarker: value.askMarker ?? "[deploy-close:v1]",
+    mode: value.mode ?? "ask",
   };
 }
 function loadSetup(env: NodeJS.ProcessEnv): DeployCloseSetup | undefined {
@@ -455,6 +458,7 @@ export async function consumeDeployClose(
     if (!validDeployRoot(root, event.threadTs, setup)) return reply({ action: "ignored", reason: "not_confirm_deploy_root" });
     if (setup.rootPrefilterMention && !rootMentionsOwner(root.text, setup.ownerSlackUserId))
       return reply({ action: "ignored", reason: "owner_not_mentioned" });
+    const phase = signal === "success" && setup.mode === "auto" ? "auto" : "ask";
     const result = await dispatch(
       {
         teamId: event.teamId,
@@ -464,7 +468,7 @@ export async function consumeDeployClose(
         senderUserId: event.senderUserId,
         text: event.text,
         mention: { type: "user", id: setup.ownerSlackUserId },
-        deployClose: { phase: "ask" },
+        deployClose: { phase },
       },
       root.text,
       signal,
@@ -472,7 +476,7 @@ export async function consumeDeployClose(
       setup,
       fetchImpl,
     );
-    console.info("deploy_close_dispatch", { ...result, signal, messageTs: event.messageTs });
+    console.info("deploy_close_dispatch", { ...result, signal, phase, messageTs: event.messageTs });
     return reply({ ...result, signal });
   } catch (error) {
     return failure(error, event.messageTs);
