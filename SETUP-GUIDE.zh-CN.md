@@ -122,12 +122,13 @@ EdgeOne Cloud Functions 会把 `Request.body` 暴露为解析值，入口通过 
 - `askBotUserId`：发出询问消息的 bot 用户 ID（niuagent 为 `U0B9SML36HG`）。
 - `confirmReaction`：确认表情名，默认 `white_check_mark`（仅 `a-z0-9_+-`）。
 - `askMarker`：询问消息必须包含的标记文本，默认 `[deploy-close:v1]`。
+- `mode`：运行模式，`"ask"`（默认，先询问再点 ✅ 确认）或 `"auto"`（生产发布成功信号下发 `phase=auto` 并保留 `jira.transition`，允许 Agent 静默自动转单；`failed` 信号仍保持 `phase=ask` 并剔除 `jira.transition`；原 `✅` confirm 路径继续保留，用于 Story/Epic 降级询问或随时回退）。
 
 入站对 `reaction_added` 只做字段过滤：`user = ownerSlackUserId`、表情等于 `confirmReaction`、`item.type=message`、频道在 `channelIds` 且未被屏蔽、`item_user = askBotUserId`。不匹配直接 200 `ignored`，不查 users.info、不入队、不打 👀；匹配则投递到 `/api/deploy-close/consume`（QStash 按 `channel:ts:user:reaction` 去重）。
 
 消费端按当前配置重新匹配，用 `conversations.replies` 取被点的消息，要求作者为 `askBotUserId`、含 `askMarker` 且是 thread 回复（根帖上的 ✅ 忽略），再校验根帖为 Confirm Deploy (production)。通过后以 `phase=confirm` 评论到同一 thread 的 issue（去重键 `reaction:<askTs>:<user>:<reaction>`），已签名的 `authorizationContext.deployClose` 带 `confirmedBy`、`askTs`、`reactionEventTs`。
 
-`jira.transition` 在 `deployClose` 链路里只在 `phase=confirm` 且 `confirmedBy` 等于事件发送者时保留（`ask` 阶段及非 owner 确认一律剔除）；常规人工对话（非 `deployClose` 链路）按 `RELAY_AUTHORIZATION_POLICY` 中命中的角色 profile 原样放行。
+`jira.transition` 在 `deployClose` 链路里只在以下两类可信阶段保留：`phase=confirm` 且 `confirmedBy` 等于事件发送者，或服务端显式配置 `mode="auto"` 下发的生产发布成功 `phase=auto`（`ask` 阶段、`failed` 信号及非 owner 确认一律剔除）；常规人工对话（非 `deployClose` 链路）按 `RELAY_AUTHORIZATION_POLICY` 中命中的角色 profile 原样放行。
 
 普通入站与值班入站调用 `users.info` 时，除过滤 `is_bot` 外，还会自动忽略外部 Slack Connect 用户（`team_id` 缺失或不等于 `SLACK_TEAM_ID`）、访客（`is_restricted` / `is_ultra_restricted` / `is_stranger`）及已停用账号（`deleted`），避免 `SLACK_BOT_ALLOWED_SENDER_IDS=all` 放进非本 workspace 正式成员。
 
